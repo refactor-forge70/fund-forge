@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use chrono::{Duration, NaiveDate};
 use chrono_tz::Australia;
 use colored::Colorize;
@@ -9,6 +10,7 @@ use ff_standard_lib::standardized_types::subscriptions::{DataSubscription, Symbo
 use ff_standard_lib::strategies::fund_forge_strategy::FundForgeStrategy;
 use rust_decimal_macros::dec;
 use tokio::sync::mpsc;
+use tokio::task;
 use ff_standard_lib::gui_types::settings::Color;
 use ff_standard_lib::product_maps::rithmic::maps::{get_futures_exchange, get_futures_trading_hours};
 use ff_standard_lib::product_maps::rithmic::rollover::get_front_month;
@@ -25,7 +27,7 @@ use ff_standard_lib::strategies::indicators::indicator_events::IndicatorEvents;
 #[tokio::main]
 async fn main() {
     let (strategy_event_sender, strategy_event_receiver) = mpsc::channel(100);
-    let account = Account::new(Brokerage::Rithmic(RithmicSystem::Apex), "APEX-3396-168".to_string());
+    let account = Account::new(Brokerage::Rithmic(RithmicSystem::Apex), "APEX-3396-169".to_string());
     let symbol_name = SymbolName::from("MNQ");
     let exchange = get_futures_exchange(&symbol_name).unwrap();
 
@@ -38,7 +40,7 @@ async fn main() {
     );
 
     let strategy = FundForgeStrategy::initialize(
-        StrategyMode::Backtest,
+        StrategyMode::Live,
         dec!(100000),
         Currency::USD,
         NaiveDate::from_ymd_opt(2019, 11, 7).unwrap().and_hms_opt(0, 0, 0).unwrap(),
@@ -51,14 +53,14 @@ async fn main() {
         false,
         100,
         strategy_event_sender,
-        core::time::Duration::from_millis(200),
+        core::time::Duration::from_millis(50),
         false,
         false,
         false,
         vec![account.clone()],
     ).await;
 
-    on_data_received(strategy, strategy_event_receiver, subscription, symbol_name, account).await;
+    on_data_received(Arc::new(strategy), strategy_event_receiver, subscription, symbol_name, account).await;
 }
 
 // This strategy is designed to pyramid into strong trends using renko. It will not work trading mean reverting markets or trading in both directions.
@@ -70,7 +72,7 @@ async fn main() {
 // 5. The limit order expiry is on the exchange/rithmic side.
 // 6. It will cancel the take profit order if the position is closed.
 
-const RENKO_RANGE: Decimal = dec!(5);
+const RENKO_RANGE: Decimal = dec!(3);
 const MAX_SIZE: Decimal = dec!(20);
 const SIZE: Decimal = dec!(5);
 const INCREMENTAL_SCALP_PNL: Decimal = dec!(150);
@@ -80,7 +82,7 @@ const TRADING_SHORT: bool = false;
 
 #[allow(clippy::const_err)]
 pub async fn on_data_received(
-    strategy: FundForgeStrategy,
+    strategy: Arc<FundForgeStrategy>,
     mut event_receiver: mpsc::Receiver<StrategyEvent>,
     subscription: DataSubscription,
     symbol_name: SymbolName,
@@ -100,7 +102,7 @@ pub async fn on_data_received(
     let mut last_short_result = Result::BreakEven;
     let mut last_long_result = Result::BreakEven;
     let hours = get_futures_trading_hours(&symbol_name).unwrap();
-
+    let symbol_code = "MNQZ4".to_string();
     // The engine will send a buffer of strategy events at the specified buffer interval, it will send an empty buffer if no events were buffered in the period.
     'strategy_loop: while let Some(strategy_event) = event_receiver.recv().await {
         //println!("Strategy: Buffer Received Time: {}", strategy.time_local());
@@ -109,7 +111,6 @@ pub async fn on_data_received(
             StrategyEvent::IndicatorEvent(event) => {
                 match event {
                     IndicatorEvents::IndicatorTimeSlice(slice) => {
-                        let symbol_code = get_front_month(&symbol_name, strategy.time_utc()).unwrap();
                         for renko_value in slice {
                             if let (Some(block_open), Some(block_close)) = (renko_value.get_plot(&open), renko_value.get_plot(&close)) {
                                 let msg = format!("Renko: Open: {}, Close: {} @ {}", block_open.value, block_close.value, strategy.time_local());
@@ -158,6 +159,7 @@ pub async fn on_data_received(
                                         if two_blocks_ago_close < two_blocks_ago_open && block_close.value > block_open.value && last_close > last_open && entry_order_id == None && (!is_long || pnl > INCREMENTAL_SCALP_PNL) {
                                             let quantity = strategy.position_size(&account, &symbol_code);
                                             if quantity < MAX_SIZE {
+                                                println!("Entering Long: Time: {}", strategy.time_local());
                                                 let tif = TimeInForce::Time((strategy.time_utc() + Duration::seconds(LIMIT_ORDER_EXPIRE_IN_SECS)).timestamp());
                                                 entry_order_id = Some(strategy.limit_order(&symbol_name, Some(symbol_code.clone()), &account, None, SIZE, OrderSide::Buy, block_close.value, tif, String::from("Enter Long")).await);
                                             }
@@ -186,6 +188,7 @@ pub async fn on_data_received(
                                         if two_blocks_ago_close > two_blocks_ago_open && block_close.value < block_open.value && last_close < last_open && entry_order_id == None && (!is_short || pnl > INCREMENTAL_SCALP_PNL) {
                                             let quantity = strategy.position_size(&account, &symbol_code);
                                             if quantity < MAX_SIZE {
+                                                println!("Entering Short: Time: {}", strategy.time_local());
                                                 let tif = TimeInForce::Time((strategy.time_utc() + Duration::seconds(LIMIT_ORDER_EXPIRE_IN_SECS)).timestamp());
                                                 entry_order_id = Some(strategy.limit_order(&symbol_name, Some(symbol_code.clone()), &account, None, SIZE, OrderSide::Sell, block_close.value, tif, String::from("Enter Short")).await);
                                             }
@@ -269,6 +272,10 @@ pub async fn on_data_received(
                                 last_short_result = result;
                             }
                         }
+                        let strategy = strategy.clone();
+                        task::spawn(async move {
+                            strategy.export_trades(&String::from("./trades exports"));
+                        });
                     },
                 }
                 let msg = format!("{}, Time Local: {}", event, event.time_local(strategy.time_zone()));
