@@ -1,5 +1,5 @@
 # Fund Forge
-I am no longer working on this project. I have chosen to use QuantConnect since they have radically improved support for local development and research using cloud data.
+I am no longer working on this project. I am working on a new engine, using what I have learned. :)
 
 **Fund Forge** is an algorithmic trading engine written in Rust.
 
